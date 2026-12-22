@@ -285,7 +285,7 @@ class FeatureParser {
 // Route all script output through slf4j/logback rather than the scripting
 // `print` builtin. QuPath's per-image batch runner (0.7+) captures a script's
 // stdout and only emits it when the script returns normally — so any output
-// produced before this script's `System.exit(0)` (used below to skip the
+// produced before this script's `System.exit` (used below to skip the
 // remaining project images) is silently discarded. logback's ConsoleAppender
 // holds the original stdout and bypasses that capture, so log lines survive the
 // exit and reach the per-image .log file that is this pipeline's only artifact.
@@ -391,6 +391,7 @@ if (!geojsonFile.exists()) {
 def fileSizeMB = geojsonFile.length() / (1024.0 * 1024.0)
 log.info "  File size         : ${String.format('%.1f', fileSizeMB)} MB"
 
+def failed = false
 try {
     long t0 = System.currentTimeMillis()
 
@@ -478,6 +479,9 @@ try {
     if (errorCount > 0) {
         log.warn "  ${errorCount} features failed to parse. First error: ${firstError}"
     }
+
+    if (pathObjects.isEmpty() && errorCount > 0)
+        throw new IOException("None of the ${featureCount} features could be read. First error: ${firstError}".toString())
 
     if (pathObjects.isEmpty()) {
         log.warn "  GeoJSON contained no valid objects, skipping"
@@ -573,7 +577,9 @@ try {
     def totalObjects = hierarchy.getAllObjects(false).size()
     log.info "  OK: Imported ${pathObjects.size()} objects in ${(tDone - t0) / 1000.0}s (total in hierarchy: ${totalObjects})"
 
-} catch (Exception e) {
+} catch (Throwable e) {
+    // Throwable, so that running out of memory is also reported as a failure
+    failed = true
     log.error("Error processing '${imageName}': ${e.getMessage()}", e)
 }
 
@@ -586,8 +592,9 @@ log.info "═".repeat(60)
 // project is guaranteed to contain no duplicate stems.
 //
 // NOTE: all output above goes through slf4j/logback (not `print`) precisely so
-// it survives this System.exit(0) — see the LOGGING note at the top of the file.
+// it survives this System.exit — see the LOGGING note at the top of the file.
 if (matchedTarget) {
-    log.info "Per-image mode: target processed, exiting JVM to skip remaining images."
-    System.exit(0)
+    log.info "Per-image mode: target ${failed ? 'failed' : 'processed'}, exiting JVM to skip remaining images."
+    // A non-zero exit code makes the Nextflow task fail
+    System.exit(failed ? 1 : 0)
 }
