@@ -1,8 +1,16 @@
 import qupath.lib.objects.PathObject
 import qupath.lib.io.GsonTools
+import qupath.lib.measurements.MeasurementList
+import com.google.gson.Gson
+import com.google.gson.JsonObject
+import com.google.gson.TypeAdapter
+import com.google.gson.JsonElement
 import com.google.gson.stream.JsonReader
 import com.google.gson.stream.JsonToken
-import com.google.gson.JsonElement
+import groovy.transform.CompileStatic
+import java.lang.reflect.Field
+import java.nio.charset.StandardCharsets
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
 import java.util.concurrent.Callable
 import java.util.concurrent.Future
@@ -12,12 +20,272 @@ import qupath.lib.objects.PathAnnotationObject
 import org.slf4j.LoggerFactory
 
 // ============================================================
+// PARSING
+// ============================================================
+
+/**
+ * Splits the features of a GeoJSON stream into byte arrays, one per feature, without parsing them.
+ * Accepts a FeatureCollection or a bare array of features. Only brackets and strings are followed,
+ * so this is much faster than a JSON parser, and the features can be parsed on several threads.
+ */
+@CompileStatic
+class FeatureSplitter {
+
+    private final InputStream input
+    private final byte[] buffer = new byte[1 << 20]
+    private int position = 0
+    private int limit = 0
+    private byte[] feature = new byte[1 << 16]
+
+    FeatureSplitter(InputStream input) throws IOException {
+        this.input = input
+        int c = nextToken()
+        if (c == 0xEF && next() == 0xBB && next() == 0xBF)  // UTF-8 byte order mark
+            c = nextToken()
+        if (c == (int) ('[' as char))
+            return
+        if (c != (int) ('{' as char))
+            throw new IOException("Unexpected JSON structure: the file must start with an object or an array")
+        findFeatures()
+    }
+
+    /** Bytes of the next feature, or null after the last one. */
+    byte[] nextFeature() throws IOException {
+        int c = nextToken()
+        if (c == (int) (',' as char))
+            c = nextToken()
+        if (c == (int) (']' as char))
+            return null
+        if (c < 0)
+            throw new IOException("The file ends before the end of the features")
+        if (c != (int) ('{' as char))
+            throw new IOException("Expected a feature, found '" + (char) c + "'")
+        int length = 0
+        int depth = 0
+        boolean inString = false
+        boolean escaped = false
+        while (true) {
+            if (length == feature.length)
+                feature = Arrays.copyOf(feature, length * 2)
+            feature[length++] = (byte) c
+            if (inString) {
+                if (escaped)
+                    escaped = false
+                else if (c == 92)  // backslash
+                    escaped = true
+                else if (c == 34)  // double quote
+                    inString = false
+            } else if (c == 34) {
+                inString = true
+            } else if (c == 123 || c == 91) {  // { [
+                depth++
+            } else if (c == 125 || c == 93) {  // } ]
+                depth--
+                if (depth == 0)
+                    return Arrays.copyOf(feature, length)
+            }
+            c = next()
+            if (c < 0)
+                throw new IOException("The file ends inside a feature")
+        }
+    }
+
+    /** Move to the start of the "features" array of the root object. */
+    private void findFeatures() throws IOException {
+        int depth = 1
+        while (true) {
+            int c = nextToken()
+            if (c < 0)
+                throw new IOException("The file has no 'features' array")
+            if (c == 34) {
+                String text = readString()
+                if (depth == 1 && text == 'features') {
+                    c = nextToken()
+                    if (c == (int) (':' as char)) {
+                        if (nextToken() != (int) ('[' as char))
+                            throw new IOException("'features' is not an array")
+                        return
+                    }
+                }
+            } else if (c == 123 || c == 91) {
+                depth++
+            } else if (c == 125 || c == 93) {
+                depth--
+                if (depth == 0)
+                    throw new IOException("The file has no 'features' array")
+            }
+        }
+    }
+
+    private String readString() throws IOException {
+        def bytes = new ByteArrayOutputStream()
+        boolean escaped = false
+        while (true) {
+            int c = next()
+            if (c < 0)
+                throw new IOException("The file ends inside a string")
+            if (!escaped && c == 34)
+                return bytes.toString('UTF-8')
+            escaped = !escaped && c == 92
+            bytes.write(c)
+        }
+    }
+
+    private int nextToken() throws IOException {
+        int c = next()
+        while (c == 32 || c == 10 || c == 13 || c == 9)
+            c = next()
+        return c
+    }
+
+    private int next() throws IOException {
+        if (position == limit) {
+            limit = input.read(buffer, 0, buffer.length)
+            position = 0
+            if (limit <= 0) {
+                limit = 0
+                return -1
+            }
+        }
+        return buffer[position++] & 0xFF
+    }
+}
+
+/**
+ * Converts one GeoJSON feature to a PathObject.
+ *
+ * QuPath (0.6 to 0.7) adds measurements one at a time, and each time searches the list of names for
+ * the new name. With thousands of measurements per cell this takes most of the import time. Cells
+ * from one file normally have the same names in the same order, so here QuPath reads the first
+ * object with a given list of names, and later objects share that list and only get their own values.
+ *
+ * This sets private fields of QuPath's measurement list, because there is no public method for it.
+ * If the fields are not as expected (another QuPath version), or a feature has unusual values,
+ * QuPath reads the whole feature as before. The result is the same.
+ */
+@CompileStatic
+class FeatureParser {
+
+    private final Gson gson = GsonTools.getInstance()
+    private final TypeAdapter<JsonElement> elements = gson.getAdapter(JsonElement.class)
+    private final Map<List<String>, MeasurementList> templates = new ConcurrentHashMap<>()
+    private Class<?> listClass
+    private Field names, namesUnmodifiable, nameMap, closed, values
+    /** Reason that the fast method is not used, or null. */
+    final String unavailable
+
+    FeatureParser(boolean fast) {
+        String reason = fast ? null : 'switched off'
+        if (fast) {
+            try {
+                listClass = Class.forName('qupath.lib.measurements.NumericMeasurementList$FloatList')
+                Class<?> parent = listClass.getSuperclass()
+                names = field(parent, 'names', List.class)
+                namesUnmodifiable = field(parent, 'namesUnmodifiable', List.class)
+                nameMap = field(parent, 'map', Map.class)
+                closed = field(parent, 'isClosed', boolean.class)
+                values = field(listClass, 'values', float[].class)
+            } catch (Exception | LinkageError e) {
+                reason = e.toString()
+            }
+        }
+        unavailable = reason
+    }
+
+    private static Field field(Class<?> type, String name, Class<?> expected) {
+        Field f = type.getDeclaredField(name)
+        if (f.getType() != expected)
+            throw new NoSuchFieldException("${name} has type ${f.getType()}")
+        f.setAccessible(true)
+        return f
+    }
+
+    PathObject parse(byte[] json) throws IOException {
+        if (unavailable == null) {
+            PathObject pathObject = parseFast(json)
+            if (pathObject != null)
+                return pathObject
+        }
+        return gson.fromJson(new String(json, StandardCharsets.UTF_8), PathObject.class)
+    }
+
+    /** Returns null if QuPath should read this feature. */
+    private PathObject parseFast(byte[] json) throws IOException {
+        def reader = new JsonReader(new InputStreamReader(new ByteArrayInputStream(json), StandardCharsets.UTF_8))
+        def featureNames = new ArrayList<String>(templates.isEmpty() ? 16 : templates.keySet().iterator().next().size())
+        float[] featureValues = new float[Math.max(16, featureNames.size())]
+        def feature = new JsonObject()
+        reader.beginObject()
+        while (reader.hasNext()) {
+            String key = reader.nextName()
+            if (key == 'properties' && reader.peek() == JsonToken.BEGIN_OBJECT) {
+                def properties = new JsonObject()
+                reader.beginObject()
+                while (reader.hasNext()) {
+                    String property = reader.nextName()
+                    if (property == 'measurements' && reader.peek() == JsonToken.BEGIN_OBJECT) {
+                        reader.beginObject()
+                        while (reader.hasNext()) {
+                            featureNames.add(reader.nextName())
+                            JsonToken token = reader.peek()
+                            double value
+                            if (token == JsonToken.NUMBER)
+                                value = reader.nextDouble()
+                            else if (token == JsonToken.STRING && reader.nextString() == 'NaN')
+                                value = Double.NaN
+                            else
+                                return null
+                            if (featureNames.size() > featureValues.length)
+                                featureValues = Arrays.copyOf(featureValues, featureValues.length * 2)
+                            featureValues[featureNames.size() - 1] = (float) value
+                        }
+                        reader.endObject()
+                    } else {
+                        properties.add(property, elements.read(reader))
+                    }
+                }
+                reader.endObject()
+                feature.add(key, properties)
+            } else {
+                feature.add(key, elements.read(reader))
+            }
+        }
+        reader.endObject()
+
+        if (featureNames.isEmpty())
+            return null
+        MeasurementList template = templates.get(featureNames)
+        if (template == null) {
+            // First object with these names: let QuPath read it, and keep its list if it can be shared
+            PathObject first = gson.fromJson(new String(json, StandardCharsets.UTF_8), PathObject.class)
+            MeasurementList list = first.getMeasurementList()
+            list.close()
+            if (listClass.isInstance(list) && list.getNames() == featureNames)
+                templates.putIfAbsent(new ArrayList<String>(featureNames), list)
+            return first
+        }
+        PathObject pathObject = gson.fromJson(feature, PathObject.class)
+        MeasurementList list = pathObject.getMeasurementList()
+        if (!listClass.isInstance(list) || !list.isEmpty())
+            return null
+        synchronized (list) {
+            names.set(list, names.get(template))
+            namesUnmodifiable.set(list, namesUnmodifiable.get(template))
+            nameMap.set(list, nameMap.get(template))
+            values.set(list, Arrays.copyOf(featureValues, featureNames.size()))
+            closed.setBoolean(list, true)
+        }
+        return pathObject
+    }
+}
+
+// ============================================================
 // LOGGING
 // ============================================================
 // Route all script output through slf4j/logback rather than the scripting
 // `print` builtin. QuPath's per-image batch runner (0.7+) captures a script's
 // stdout and only emits it when the script returns normally — so any output
-// produced before this script's `System.exit(0)` (used below to skip the
+// produced before this script's `System.exit` (used below to skip the
 // remaining project images) is silently discarded. logback's ConsoleAppender
 // holds the original stdout and bypasses that capture, so log lines survive the
 // exit and reach the per-image .log file that is this pipeline's only artifact.
@@ -39,6 +307,9 @@ def filePattern   = envVars.getOrDefault('FILE_PATTERN', '{stem}.geojson')
 // Set RESOLVE_HIERARCHY=false in Nextflow env for a major speedup.
 def resolveHierarchyRaw = envVars.getOrDefault('RESOLVE_HIERARCHY', 'true').trim().toLowerCase()
 def doResolveHierarchy  = (resolveHierarchyRaw == '1' || resolveHierarchyRaw == 'true' || resolveHierarchyRaw == 'yes')
+
+// Read measurements with FeatureParser (see above). Set FAST_PARSING=false to use only QuPath's parser.
+def fastParsing = envVars.getOrDefault('FAST_PARSING', 'true').trim().toLowerCase() in ['1', 'true', 'yes', 'y']
 
 if (!geojsonDir) {
     log.error "GEOJSON_DIR environment variable is not set."
@@ -120,158 +391,97 @@ if (!geojsonFile.exists()) {
 def fileSizeMB = geojsonFile.length() / (1024.0 * 1024.0)
 log.info "  File size         : ${String.format('%.1f', fileSizeMB)} MB"
 
+def failed = false
 try {
     long t0 = System.currentTimeMillis()
 
-    // ── Stream-parse GeoJSON one feature at a time ──────────────
-    // PathIO.readObjects() loads the ENTIRE JSON tree via Gson,
-    // which for 100+ GB files requires 3-5x file size in heap.
-    // Instead, we use Gson's streaming JsonReader to parse one
-    // feature at a time, then convert to PathObject in parallel
-    // across a thread pool for maximum throughput.
-    // ────────────────────────────────────────────────────────────
+    // PathIO.readObjects() loads the whole file into memory. Here, one thread splits the file into
+    // features, and the other threads parse them.
     def nThreads = Math.max(2, Runtime.getRuntime().availableProcessors())
-    def BATCH_SIZE = 5000
-    log.info "  [1/5] Stream-parsing GeoJSON file (${String.format('%.1f', fileSizeMB)} MB) with ${nThreads} threads, batch size ${BATCH_SIZE}..."
+    def BATCH_BYTES = 4L * 1024 * 1024
+    def parser = new FeatureParser(fastParsing)
+    log.info "  [1/5] Parsing GeoJSON file (${String.format('%.1f', fileSizeMB)} MB) with ${nThreads} threads..."
+    if (parser.unavailable)
+        log.warn "  Fast parsing of measurements is not used: ${parser.unavailable}"
 
-    def gson = GsonTools.getInstance()
-    def jsonElementAdapter = gson.getAdapter(JsonElement.class)
-    def pathObjects = Collections.synchronizedList(new ArrayList<PathObject>(500_000))
+    def pathObjects = new ArrayList<PathObject>()
     int featureCount = 0
     int errorCount = 0
+    String firstError = null
 
     def executor = Executors.newFixedThreadPool(nThreads)
-    def pendingFutures = new ArrayList<Future<List>>()
+    def pending = new ArrayDeque<Future<List>>()
 
-    // Submit a batch of JsonElements for parallel conversion to PathObjects
-    def submitBatch = { List<JsonElement> batch ->
-        def localBatch = new ArrayList<JsonElement>(batch)
-        pendingFutures.add(executor.submit({
-            def results = new ArrayList<PathObject>(localBatch.size())
-            int localErrors = 0
-            for (elem in localBatch) {
+    def submitBatch = { List<byte[]> batch ->
+        pending.add(executor.submit({
+            def results = new ArrayList<PathObject>(batch.size())
+            int errors = 0
+            String error = null
+            for (json in batch) {
                 try {
-                    def obj = gson.fromJson(elem, PathObject.class)
+                    def obj = parser.parse(json)
                     if (obj != null) results.add(obj)
-                } catch (Exception fe) {
-                    localErrors++
+                } catch (Exception e) {
+                    errors++
+                    if (error == null) error = e.toString()
                 }
             }
-            return [results, localErrors]
+            return [results, errors, error]
         } as Callable<List>))
     }
 
-    // Drain completed futures to free memory
-    def drainFutures = {
-        for (future in pendingFutures) {
-            def result = future.get()
-            List<PathObject> objs = result[0]
-            int errs = result[1]
-            pathObjects.addAll(objs)
-            errorCount += errs
+    // Collect the oldest batches, so that the objects keep the order of the file
+    def collectBatches = { int maxPending ->
+        while (pending.size() > maxPending) {
+            def (objects, errors, error) = pending.remove().get()
+            pathObjects.addAll(objects)
+            errorCount += errors
+            if (firstError == null) firstError = error
         }
-        pendingFutures.clear()
     }
-
-    def currentBatch = new ArrayList<JsonElement>(BATCH_SIZE)
 
     def fis = new FileInputStream(geojsonFile)
-    def bis = new BufferedInputStream(fis, 64 * 1024 * 1024)  // 64 MB read buffer
-    def rawStream = isGzipped ? new GZIPInputStream(bis, 64 * 1024 * 1024) : bis
-    def isr = new InputStreamReader(rawStream, 'UTF-8')
-    def reader = new JsonReader(isr)
-    reader.setLenient(true)
-
-    // Closure to process one feature element from the stream
-    def processElement = { ->
-        def element = jsonElementAdapter.read(reader)
-        currentBatch.add(element)
-        featureCount++
-
-        if (currentBatch.size() >= BATCH_SIZE) {
-            submitBatch(currentBatch)
-            currentBatch = new ArrayList<JsonElement>(BATCH_SIZE)
-
-            // Drain futures periodically to avoid unbounded memory growth
-            // (drain every nThreads*2 batches so the pool stays fed)
-            if (pendingFutures.size() >= nThreads * 2) {
-                drainFutures()
-            }
-        }
-
-        if (featureCount % 100_000 == 0) {
-            def rt = Runtime.getRuntime()
-            def usedMB = (rt.totalMemory() - rt.freeMemory()) / (1024L * 1024L)
-            def maxMB  = rt.maxMemory() / (1024L * 1024L)
-            def elapsed = (System.currentTimeMillis() - t0) / 1000.0
-            def rate = featureCount / elapsed
-            log.info "    ... parsed ${featureCount} features (${pathObjects.size()} converted, memory: ${usedMB}/${maxMB} MB, ${String.format('%.0f', rate)} feat/s)"
-        }
-    }
-
     try {
-        def firstToken = reader.peek()
-
-        if (firstToken == JsonToken.BEGIN_OBJECT) {
-            // Standard FeatureCollection: { "type": "FeatureCollection", "features": [...] }
-            reader.beginObject()
-            boolean foundFeatures = false
-            while (reader.hasNext()) {
-                def key = reader.nextName()
-                if (key == "features") {
-                    foundFeatures = true
-                    reader.beginArray()
-                    while (reader.hasNext()) {
-                        processElement()
-                    }
-                    reader.endArray()
-                } else {
-                    reader.skipValue()
-                }
+        def splitter = new FeatureSplitter(isGzipped ? new GZIPInputStream(fis, 1 << 20) : fis)
+        def batch = new ArrayList<byte[]>()
+        long batchBytes = 0
+        byte[] json
+        while ((json = splitter.nextFeature()) != null) {
+            batch.add(json)
+            batchBytes += json.length
+            featureCount++
+            if (batchBytes >= BATCH_BYTES) {
+                submitBatch(batch)
+                batch = new ArrayList<byte[]>()
+                batchBytes = 0
+                collectBatches(nThreads * 3)
             }
-            reader.endObject()
-            if (!foundFeatures) {
-                log.error "  JSON object had no 'features' key — is this a valid GeoJSON FeatureCollection?"
-                log.info "═".repeat(60)
-                executor.shutdownNow()
-                return
+            if (featureCount % 100_000 == 0) {
+                def rt = Runtime.getRuntime()
+                def usedMB = (rt.totalMemory() - rt.freeMemory()).intdiv(1024L * 1024L)
+                def elapsed = (System.currentTimeMillis() - t0) / 1000.0
+                log.info "    ... read ${featureCount} features (memory: ${usedMB}/${rt.maxMemory().intdiv(1024L * 1024L)} MB, ${String.format('%.0f', featureCount / elapsed)} feat/s)"
             }
-
-        } else if (firstToken == JsonToken.BEGIN_ARRAY) {
-            // Bare array of features: [ { "type": "Feature", ... }, ... ]
-            reader.beginArray()
-            while (reader.hasNext()) {
-                processElement()
-            }
-            reader.endArray()
-
-        } else {
-            log.error "  Unexpected JSON structure (expected object or array, got ${firstToken})"
-            log.info "═".repeat(60)
-            executor.shutdownNow()
-            return
         }
+        if (batch)
+            submitBatch(batch)
+        collectBatches(0)
     } finally {
-        reader.close()
+        fis.close()
+        executor.shutdownNow()
     }
-
-    // Submit any remaining features
-    if (!currentBatch.isEmpty()) {
-        submitBatch(currentBatch)
-    }
-
-    // Drain all remaining futures
-    drainFutures()
-    executor.shutdown()
 
     long tRead = System.currentTimeMillis()
     def rt = Runtime.getRuntime()
-    def usedMB = (rt.totalMemory() - rt.freeMemory()) / (1024L * 1024L)
-    def maxMB  = rt.maxMemory() / (1024L * 1024L)
+    def usedMB = (rt.totalMemory() - rt.freeMemory()).intdiv(1024L * 1024L)
+    def maxMB  = rt.maxMemory().intdiv(1024L * 1024L)
     log.info "  [1/5] Read complete: ${pathObjects.size()} objects from ${featureCount} features in ${(tRead - t0) / 1000.0}s (memory: ${usedMB}/${maxMB} MB)"
     if (errorCount > 0) {
-        log.warn "  ${errorCount} features failed to parse"
+        log.warn "  ${errorCount} features failed to parse. First error: ${firstError}"
     }
+
+    if (pathObjects.isEmpty() && errorCount > 0)
+        throw new IOException("None of the ${featureCount} features could be read. First error: ${firstError}".toString())
 
     if (pathObjects.isEmpty()) {
         log.warn "  GeoJSON contained no valid objects, skipping"
@@ -367,7 +577,9 @@ try {
     def totalObjects = hierarchy.getAllObjects(false).size()
     log.info "  OK: Imported ${pathObjects.size()} objects in ${(tDone - t0) / 1000.0}s (total in hierarchy: ${totalObjects})"
 
-} catch (Exception e) {
+} catch (Throwable e) {
+    // Throwable, so that running out of memory is also reported as a failure
+    failed = true
     log.error("Error processing '${imageName}': ${e.getMessage()}", e)
 }
 
@@ -380,8 +592,9 @@ log.info "═".repeat(60)
 // project is guaranteed to contain no duplicate stems.
 //
 // NOTE: all output above goes through slf4j/logback (not `print`) precisely so
-// it survives this System.exit(0) — see the LOGGING note at the top of the file.
+// it survives this System.exit — see the LOGGING note at the top of the file.
 if (matchedTarget) {
-    log.info "Per-image mode: target processed, exiting JVM to skip remaining images."
-    System.exit(0)
+    log.info "Per-image mode: target ${failed ? 'failed' : 'processed'}, exiting JVM to skip remaining images."
+    // A non-zero exit code makes the Nextflow task fail
+    System.exit(failed ? 1 : 0)
 }
